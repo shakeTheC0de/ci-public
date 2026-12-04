@@ -1,0 +1,245 @@
+name: Dependabot auto-merge
+
+on:
+  workflow_call:
+    inputs:
+      merge_method:
+        type: string
+        default: squash
+      required_label:
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: read
+  actions: read
+
+jobs:
+  automerge:
+    name: Merge Dependabot PR if CI is green
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      REQUIRED_LABEL: ${{ inputs.required_label }}
+      MERGE_METHOD: ${{ inputs.merge_method }}
+    steps:
+      - name: Evaluate and merge
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const run = context.payload.workflow_run;
+
+            if (!run) {
+              core.info('No workflow_run payload; nothing to do.');
+              return;
+            }
+            if (run.conclusion !== 'success') {
+              core.info(`CI concluded ${run.conclusion}; not merging.`);
+              return;
+            }
+
+            const prRefs = run.pull_requests || [];
+            if (prRefs.length === 0) {
+              core.info('No pull request associated with this run.');
+              return;
+            }
+
+            const number = prRefs[0].number;
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            let pr;
+            let files;
+
+            for (let attempt = 0; attempt < 20; attempt += 1) {
+              const response = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: number,
+              });
+              pr = response.data;
+
+              if (pr.state !== 'open' || pr.draft) {
+                core.info('PR is not open/draft; skipping.');
+                return;
+              }
+              if (pr.user.login !== 'dependabot[bot]') {
+                core.info(`PR author is ${pr.user.login}; not Dependabot.`);
+                return;
+              }
+              if (pr.head.repo.full_name !== `${owner}/${repo}`) {
+                core.info('PR comes from a fork; refusing to auto-merge.');
+                return;
+              }
+              if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
+                core.info('PR has conflicts; skipping.');
+                return;
+              }
+
+              const labels = (pr.labels || []).map((label) => label.name);
+              if (labels.includes('do-not-automerge')) {
+                core.info('PR has do-not-automerge label; skipping.');
+                return;
+              }
+              if (process.env.REQUIRED_LABEL && !labels.includes(process.env.REQUIRED_LABEL)) {
+                core.info(`PR does not have required label ${process.env.REQUIRED_LABEL}.`);
+                return;
+              }
+
+              files = await github.paginate(github.rest.pulls.listFiles, {
+                owner,
+                repo,
+                pull_number: number,
+                per_page: 100,
+              });
+
+              const allowed = [
+                /^package(-lock)?\.json$/,
+                /^pnpm-lock\.yaml$/,
+                /^yarn\.lock$/,
+                /^pyproject\.toml$/,
+                /^uv\.lock$/,
+                /^requirements.*\.txt$/,
+                /^Cargo(\.toml|\.lock)$/,
+                /^Dockerfile$/,
+                /^docker-compose.*\.ya?ml$/,
+                /^compose.*\.ya?ml$/,
+                /^\.github\/workflows\/.*\.ya?ml$/,
+                /^\.github\/dependabot\.ya?ml$/,
+                /^(server|api)\/package(-lock)?\.json$/,
+                /^(server|api)\/Dockerfile$/,
+                /^deploy\/.*\.ya?ml$/,
+                /^\.github\/.*\.ya?ml$/,
+              ];
+              const unexpected = files.filter(
+                (file) => !allowed.some((pattern) => pattern.test(file.filename)),
+              );
+              if (unexpected.length > 0) {
+                await github.rest.issues.createComment({
+                  owner,
+                  repo,
+                  issue_number: number,
+                  body:
+                    'Auto-merge bloqueado: la PR toca archivos que no son de dependencias o configuración:\n\n' +
+                    unexpected.map((file) => `- \`${file.filename}\``).join('\n') +
+                    '\n\nRequiere revisión manual.',
+                });
+                core.info('PR touches unexpected files; skipping.');
+                return;
+              }
+
+              const checkRuns = await github.paginate(github.rest.checks.listForRef, {
+                owner,
+                repo,
+                ref: pr.head.sha,
+                per_page: 100,
+              });
+              const failing = checkRuns.filter(
+                (check) =>
+                  check.status === 'completed' &&
+                  !['success', 'neutral', 'skipped'].includes(check.conclusion),
+              );
+              const pending = checkRuns.filter(
+                (check) => check.status !== 'completed',
+              );
+              const status = await github.rest.repos.getCombinedStatusForRef({
+                owner,
+                repo,
+                ref: pr.head.sha,
+              });
+              const statusOk =
+                status.data.state === 'success' || status.data.total_count === 0;
+
+              if (failing.length === 0 && pending.length === 0 && statusOk) {
+                break;
+              }
+              if (failing.length > 0) {
+                core.info(
+                  `Failing checks: ${failing.map((check) => check.name).join(', ')}`,
+                );
+                return;
+              }
+              core.info(
+                `Waiting for checks: pending=${pending.length} status=${status.data.state}`,
+              );
+              await sleep(30_000);
+            }
+
+            if (!pr || !files) {
+              core.info('Could not evaluate PR.');
+              return;
+            }
+
+            const finalCheckRuns = await github.paginate(github.rest.checks.listForRef, {
+              owner,
+              repo,
+              ref: pr.head.sha,
+              per_page: 100,
+            });
+            const finalFailing = finalCheckRuns.filter(
+              (check) =>
+                check.status === 'completed' &&
+                !['success', 'neutral', 'skipped'].includes(check.conclusion),
+            );
+            const finalPending = finalCheckRuns.filter(
+              (check) => check.status !== 'completed',
+            );
+            const finalStatus = await github.rest.repos.getCombinedStatusForRef({
+              owner,
+              repo,
+              ref: pr.head.sha,
+            });
+            const finalStatusOk =
+              finalStatus.data.state === 'success' || finalStatus.data.total_count === 0;
+
+            if (finalFailing.length > 0 || finalPending.length > 0 || !finalStatusOk) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: number,
+                body:
+                  'Auto-merge no ejecutado: el CI no está completamente en verde ' +
+                  `(pendientes: ${finalPending.length}, fallos: ${finalFailing.length}, ` +
+                  `estado: ${finalStatus.data.state}).`,
+              });
+              core.info('CI not fully green after waiting.');
+              return;
+            }
+
+            try {
+              await github.rest.pulls.merge({
+                owner,
+                repo,
+                pull_number: number,
+                merge_method: process.env.MERGE_METHOD || 'squash',
+              });
+            } catch (error) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: number,
+                body: `Auto-merge falló al mergear: ${error.message}`,
+              });
+              throw error;
+            }
+
+            try {
+              await github.rest.git.deleteRef({
+                owner,
+                repo,
+                ref: `heads/${pr.head.ref}`,
+              });
+            } catch (error) {
+              core.info(`No se pudo borrar la rama: ${error.message}`);
+            }
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: number,
+              body: `Auto-merge completado tras CI verde: ${run.html_url}`,
+            });
