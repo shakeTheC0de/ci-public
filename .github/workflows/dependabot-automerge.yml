@@ -9,6 +9,9 @@ on:
       required_label:
         type: string
         default: ""
+      post_merge_workflows:
+        type: string
+        default: "ci.yml"
 
 permissions:
   contents: write
@@ -16,7 +19,7 @@ permissions:
   issues: write
   checks: read
   statuses: read
-  actions: read
+  actions: write
 
 jobs:
   automerge:
@@ -26,6 +29,7 @@ jobs:
     env:
       REQUIRED_LABEL: ${{ inputs.required_label }}
       MERGE_METHOD: ${{ inputs.merge_method }}
+      POST_MERGE_WORKFLOWS: ${{ inputs.post_merge_workflows }}
     steps:
       - name: Evaluate and merge
         uses: actions/github-script@v7
@@ -243,3 +247,21 @@ jobs:
               issue_number: number,
               body: `Auto-merge completado tras CI verde: ${run.html_url}`,
             });
+
+            const postMerge = (process.env.POST_MERGE_WORKFLOWS || '')
+              .split(',')
+              .map((name) => name.trim())
+              .filter(Boolean);
+            for (const workflow of postMerge) {
+              try {
+                await github.rest.actions.createWorkflowDispatch({
+                  owner,
+                  repo,
+                  workflow_id: workflow,
+                  ref: 'main',
+                });
+                core.info(`Workflow lanzado en main: ${workflow}`);
+              } catch (error) {
+                core.warning(`No se pudo lanzar ${workflow}: ${error.message}`);
+              }
+            }
