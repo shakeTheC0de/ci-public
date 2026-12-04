@@ -105,7 +105,7 @@ jobs:
                 /^uv\.lock$/,
                 /^requirements.*\.txt$/,
                 /^Cargo(\.toml|\.lock)$/,
-                /^Dockerfile$/,
+                /^Dockerfile(\..+)?$/,
                 /^docker-compose.*\.ya?ml$/,
                 /^compose.*\.ya?ml$/,
                 /^\.github\/workflows\/.*\.ya?ml$/,
